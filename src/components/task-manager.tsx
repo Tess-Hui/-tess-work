@@ -1,3 +1,9 @@
+import { revalidatePath } from "next/cache";
+import { inArray, sql } from "drizzle-orm";
+import { pgTable, text, uuid } from "drizzle-orm/pg-core";
+import { getDb } from "@/db/client";
+import { requireAuth } from "@/lib/auth";
+
 import Link from "next/link";
 import {
   CheckCircle2,
@@ -243,7 +249,56 @@ function TaskForm({ task }: { task: Task | null }) {
   );
 }
 
-function TaskList({ items, status }: { items: Task[]; status: TaskStatus }) {
+const progress = pgTable("task_progress_notes", {
+  taskId: uuid("task_id").primaryKey(),
+  note: text("note").notNull(),
+});
+
+let initialized = false;
+async function progressDb() {
+  const db = await getDb();
+  if (!initialized) {
+    await db.execute(sql`CREATE TABLE IF NOT EXISTS task_progress_notes (
+      task_id uuid PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+      note text NOT NULL
+    )`);
+    initialized = true;
+  }
+  return db;
+}
+
+async function saveProgress(id: string, form: FormData) {
+  "use server";
+  await requireAuth();
+  const value = form.get("progress");
+  if (typeof value !== "string") throw new Error("请填写当前状态");
+  const note = value.trim();
+  const db = await progressDb();
+  await db.insert(progress).values({ taskId: id, note })
+    .onConflictDoUpdate({ target: progress.taskId, set: { note } });
+  revalidatePath("/tasks");
+  revalidatePath("/completed");
+}
+
+function ProgressRow({ id, note }: { id: string; note: string }) {
+  return (
+    <form action={saveProgress.bind(null, id)} className="group mt-2 flex items-start gap-2 text-sm">
+      <label htmlFor={"progress-" + id} className="shrink-0 py-1 text-slate-500">当前状态</label>
+      <textarea
+        key={note}
+        id={"progress-" + id}
+        name="progress"
+        defaultValue={note}
+        rows={1}
+        placeholder="填写进展或卡住的原因"
+        className="min-w-0 flex-1 resize-y rounded-md px-1 py-1 text-slate-800 [field-sizing:content] placeholder:text-slate-400 focus:bg-white focus:outline-blue-500"
+      />
+      <SubmitButton size="sm" variant="secondary">保存</SubmitButton>
+    </form>
+  );
+}
+
+async function TaskList({ items, status }: { items: Task[]; status: TaskStatus }) {
   if (!items.length) {
     return (
       <EmptyState
@@ -253,6 +308,11 @@ function TaskList({ items, status }: { items: Task[]; status: TaskStatus }) {
       />
     );
   }
+
+  const db = await progressDb();
+  const rows = await db.select().from(progress)
+    .where(inArray(progress.taskId, items.map((item) => item.id)));
+  const notes = new Map(rows.map((row) => [row.taskId, row.note] as const));
 
   return (
     <div className="grid gap-3">
@@ -274,6 +334,11 @@ function TaskList({ items, status }: { items: Task[]; status: TaskStatus }) {
                 ) : null}
               </div>
               <h3 className="mt-3 text-base font-semibold text-slate-950">{task.content}</h3>
+              {status === "todo" ? (
+                <ProgressRow id={task.id} note={notes.get(task.id) ?? ""} />
+              ) : notes.get(task.id) ? (
+                <p className="mt-2 whitespace-pre-wrap break-words text-sm text-slate-600">当前状态　{notes.get(task.id)}</p>
+              ) : null}
               <div className="mt-3 grid gap-1 text-sm text-slate-500 sm:grid-cols-2">
                 <span>计划完成：{formatDateTime(task.plannedAt)}</span>
                 <span>实际完成：{formatDateTime(task.completedAt)}</span>
